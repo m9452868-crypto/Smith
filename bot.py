@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import uuid
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
@@ -396,6 +397,19 @@ async def health_check(request):
   return web.Response(text="Calculator Bot is running!")
 
 
+async def keep_alive(port: int):
+  """Периодически пингует локальный сервер, чтобы процесс не засыпал"""
+  while True:
+    try:
+      url = f"http://127.0.0.1:{port}/"
+      async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+          logging.info(f"Keep-alive ping to {url}, status: {response.status}")
+    except Exception as e:
+      logging.error(f"Keep-alive ping failed: {e}")
+    await asyncio.sleep(300)  # Пауза 5 минут
+
+
 async def main():
   app = web.Application()
   app.router.add_get("/", health_check)
@@ -407,6 +421,10 @@ async def main():
   await site.start()
 
   print(f"Бот успішно запущений на порту {port}!")
+
+  # Запускаем фоновую задачу для самопинга
+  asyncio.create_task(keep_alive(port))
+
   await dp.start_polling(bot)
 
 
