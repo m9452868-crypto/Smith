@@ -202,7 +202,7 @@ async def cmd_start(message: Message):
       "/balance — переглянути поточний баланс\n"
       "/cancel — скасувати останню дію або дію з повідомлення у відповідь\n"
       "/reset — скинути баланс\n\n"
-      "Создатель бота @SNOWyouNo"
+      "Создатель телеграмм бота @SNOWyouNo"
   )
   await message.answer(text, parse_mode="Markdown")
 
