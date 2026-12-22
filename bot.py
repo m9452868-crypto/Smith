@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import logging
 import os
 import re
@@ -16,12 +17,16 @@ from aiogram.types import (
 )
 from supabase import Client, create_client
 
-# Твои реальные данные
-API_TOKEN = "8821176519:AAElZZGxZe4ApnDCshtHB--_wmzwGIiT5AU"
-SUPABASE_URL = "https://icfaxszodkpqqmkgvbbv.supabase.co"
-SUPABASE_KEY = "sb_publishable_rtdALSldJ8O17Fm7RfTzZQ_e4kuWqPL"
+API_TOKEN = os.environ.get(
+    "API_TOKEN", "8821176519:AAElZZGxZe4ApnDCshtHB--_wmzwGIiT5AU"
+)
+SUPABASE_URL = os.environ.get(
+    "SUPABASE_URL", "https://icfaxszodkpqqmkgvbbv.supabase.co"
+)
+SUPABASE_KEY = os.environ.get(
+    "SUPABASE_KEY", "sb_publishable_rtdALSldJ8O17Fm7RfTzZQ_e4kuWqPL"
+)
 
-# Инициализация базы данных (работает в фоне)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 logging.basicConfig(level=logging.INFO)
@@ -29,39 +34,111 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
 
-# Словарь для хранения последней операции (на случай отмены без реплая)
-user_last_action = {}
+
+def now_iso() -> str:
+  return datetime.now(timezone.utc).isoformat()
 
 
-def get_user_balance(user_id: int):
-  """Получает баланс из базы данных. Если пользователя нет — создает строку с нулями."""
-  response = (
-      supabase.table("user_balances")
-      .select("usd, uah")
-      .eq("user_id", user_id)
-      .execute()
-  )
+def get_user_balance(user_id: int) -> dict[str, float] | None:
+  """Возвращает актуальный баланс из Supabase. None — при ошибке БД (не сбрасываем в 0)."""
+  try:
+    response = (
+        supabase.table("user_balances")
+        .select("usd, uah, updated_at")
+        .eq("user_id", user_id)
+        .order("updated_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    if response.data:
+      row = response.data[0]
+      return {
+          "USD": float(row["usd"]),
+          "UAH": float(row["uah"]),
+      }
 
-  if response.data:
-    return {
-        "USD": float(response.data[0]["usd"]),
-        "UAH": float(response.data[0]["uah"]),
+    initial_data = {
+        "user_id": user_id,
+        "usd": 0.0,
+        "uah": 0.0,
+        "updated_at": now_iso(),
     }
-  else:
-    initial_data = {"user_id": user_id, "usd": 0.0, "uah": 0.0}
-    supabase.table("user_balances").insert(initial_data).execute()
+    supabase.table("user_balances").upsert(
+        initial_data, on_conflict="user_id"
+    ).execute()
     return {"USD": 0.0, "UAH": 0.0}
+  except Exception as e:
+    logging.error(f"Supabase get_user_balance error for {user_id}: {e}")
+    return None
 
 
-def save_user_balance(user_id: int, usd: float, uah: float):
-  """Сохраняет актуальный баланс в базу данных"""
-  supabase.table("user_balances").upsert(
-      {"user_id": user_id, "usd": usd, "uah": uah}
-  ).execute()
+def save_user_balance(user_id: int, usd: float, uah: float) -> bool:
+  """Перезаписывает актуальный баланс пользователя по user_id."""
+  try:
+    supabase.table("user_balances").upsert(
+        {
+            "user_id": user_id,
+            "usd": usd,
+            "uah": uah,
+            "updated_at": now_iso(),
+        },
+        on_conflict="user_id",
+    ).execute()
+    return True
+  except Exception as e:
+    logging.error(f"Supabase save_user_balance error for {user_id}: {e}")
+    return False
+
+
+def get_last_action(user_id: int) -> dict | None:
+  try:
+    res = (
+        supabase.table("user_last_actions")
+        .select("currency, sign, amount")
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+    )
+    if res.data:
+      row = res.data[0]
+      return {
+          "currency": row["currency"],
+          "sign": row["sign"],
+          "amount": float(row["amount"]),
+      }
+    return None
+  except Exception as e:
+    logging.error(f"Supabase get_last_action error for {user_id}: {e}")
+    return None
+
+
+def set_last_action(user_id: int, currency: str, sign: str, amount: float):
+  try:
+    supabase.table("user_last_actions").upsert(
+        {
+            "user_id": user_id,
+            "currency": currency,
+            "sign": sign,
+            "amount": amount,
+            "updated_at": now_iso(),
+        },
+        on_conflict="user_id",
+    ).execute()
+  except Exception as e:
+    logging.error(f"Supabase set_last_action error for {user_id}: {e}")
+
+
+def clear_last_action(user_id: int):
+  try:
+    supabase.table("user_last_actions").delete().eq(
+        "user_id", user_id
+    ).execute()
+  except Exception as e:
+    logging.error(f"Supabase clear_last_action error for {user_id}: {e}")
 
 
 def parse_expression(text: str):
-  """Универсальная функция парсинга суммы без изменения базы данных"""
+  """Универсальная функция парсинга суммы без изменения базы данных."""
   text = text.strip().lower().replace(",", ".")
 
   pattern = r"([+-])\s*([\d.]+)\s*(usd|\$|грн|uah|гривень|гривен|долларов|долл)?|([\d.]+)\s*(usd|\$|грн|uah|гривень|гривен|долларов|долл)"
@@ -91,28 +168,25 @@ def parse_expression(text: str):
 
 
 def parse_and_update(user_id: int, text: str):
-  """Парсит текст и сразу обновляет баланс в базе данных"""
+  """Парсит текст и обновляет баланс в базе данных."""
   parsed = parse_expression(text)
   if not parsed:
     return None
 
   action, amount, currency, sign = parsed
   balances = get_user_balance(user_id)
+  if balances is None:
+    return "DB_ERROR"
 
   if sign == "-":
     balances[currency] -= amount
   else:
     balances[currency] += amount
 
-  save_user_balance(user_id, balances["USD"], balances["UAH"])
+  if not save_user_balance(user_id, balances["USD"], balances["UAH"]):
+    return "DB_ERROR"
 
-  # Сохраняем последнюю операцию для команды /cancel без реплая
-  user_last_action[user_id] = {
-      "currency": currency,
-      "sign": sign,
-      "amount": amount,
-  }
-
+  set_last_action(user_id, currency, sign, amount)
   return action, amount, currency, balances
 
 
@@ -136,6 +210,12 @@ async def cmd_start(message: Message):
 @dp.message(Command("balance"))
 async def cmd_balance(message: Message):
   balances = get_user_balance(message.from_user.id)
+  if balances is None:
+    await message.answer(
+        "⚠️ Тимчасова помилка з'єднання з базою. Баланс не змінено."
+    )
+    return
+
   response = (
       f"💰 **Твій поточний баланс:**\n\n"
       f"🇺🇸 USD: `{balances['USD']:.2f}`\n"
@@ -146,8 +226,11 @@ async def cmd_balance(message: Message):
 
 @dp.message(Command("reset"))
 async def cmd_reset(message: Message):
-  save_user_balance(message.from_user.id, 0.0, 0.0)
-  user_last_action.pop(message.from_user.id, None)
+  user_id = message.from_user.id
+  if not save_user_balance(user_id, 0.0, 0.0):
+    await message.answer("⚠️ Не вдалося скинути баланс через помилку бази.")
+    return
+  clear_last_action(user_id)
   await message.answer("🔄 Баланс успішно скинуто до нуля!")
 
 
@@ -155,7 +238,6 @@ async def cmd_reset(message: Message):
 async def cmd_cancel(message: Message):
   user_id = message.from_user.id
 
-  # Режим 1: Отмена через ответ на абсолютно любое сообщение (с суммой +/-)
   if message.reply_to_message:
     reply_msg = message.reply_to_message
     reply_text = reply_msg.text or reply_msg.caption or ""
@@ -164,14 +246,23 @@ async def cmd_cancel(message: Message):
     if parsed:
       _, amount, currency, sign = parsed
       balances = get_user_balance(user_id)
+      if balances is None:
+        await message.answer(
+            "⚠️ Помилка читання бази. Скасування не виконано."
+        )
+        return
 
-      # Если в сообщении был плюс, то при отмене вычитаем. Если минус — добавляем.
       if sign == "+":
         balances[currency] -= amount
       else:
         balances[currency] += amount
 
-      save_user_balance(user_id, balances["USD"], balances["UAH"])
+      if not save_user_balance(user_id, balances["USD"], balances["UAH"]):
+        await message.answer(
+            "⚠️ Помилка збереження балансу. Скасування не виконано."
+        )
+        return
+
       await message.answer(
           f"❌ **Скасовано суму з повідомлення:** `{sign}{amount}"
           f" {currency}`\n\n💰 **Поточний баланс:**\n🇺🇸 USD:"
@@ -187,8 +278,8 @@ async def cmd_cancel(message: Message):
       )
       return
 
-  # Режим 2: Отмена последней операции без реплая
-  if user_id not in user_last_action:
+  last = get_last_action(user_id)
+  if not last:
     await message.answer(
         "❌ Немає останніх дій для скасування. Або відповідьте командою /cancel"
         " на будь-яке повідомлення з сумою.",
@@ -196,29 +287,34 @@ async def cmd_cancel(message: Message):
     )
     return
 
-  last = user_last_action[user_id]
   currency = last["currency"]
   sign = last["sign"]
   amount = last["amount"]
 
   balances = get_user_balance(user_id)
+  if balances is None:
+    await message.answer("⚠️ Помилка читання бази. Скасування не виконано.")
+    return
+
   if sign == "+":
     balances[currency] -= amount
   else:
     balances[currency] += amount
 
-  save_user_balance(user_id, balances["USD"], balances["UAH"])
-  del user_last_action[user_id]
+  if not save_user_balance(user_id, balances["USD"], balances["UAH"]):
+    await message.answer("⚠️ Помилка збереження балансу. Скасування не виконано.")
+    return
+
+  clear_last_action(user_id)
 
   await message.answer(
       f"❌ **Останню дію скасовано!** (Скасовано: {sign}{amount}"
       f" {currency})\n\n💰 **Поточний баланс:**\n🇺🇸 USD:"
-      f" `{balances['USD']:.2f}`\n🇺🇦 UAH:`{balances['UAH']:.2f}`",
+      f" `{balances['USD']:.2f}`\n🇺🇦 UAH: `{balances['UAH']:.2f}`",
       parse_mode="Markdown",
   )
 
 
-# Обработка текстовых сообщений
 @dp.message(F.text)
 async def calculate_message(message: Message):
   text = message.text.strip()
@@ -227,10 +323,15 @@ async def calculate_message(message: Message):
     return
 
   result = parse_and_update(message.from_user.id, text)
-  if not result:
+  if result is None:
     await message.answer(
         "❌ Не зрозумів формат суми. Приклад: `Продаж +37$` або `-100 грн`",
         parse_mode="Markdown",
+    )
+    return
+  if result == "DB_ERROR":
+    await message.answer(
+        "⚠️ Помилка бази даних. Баланс не змінено, спробуй ще раз."
     )
     return
 
@@ -244,7 +345,6 @@ async def calculate_message(message: Message):
   await message.answer(response, parse_mode="Markdown")
 
 
-# Обработка фотографий
 @dp.message(F.photo)
 async def calculate_photo(message: Message):
   caption = message.caption
@@ -253,10 +353,15 @@ async def calculate_photo(message: Message):
     return
 
   result = parse_and_update(message.from_user.id, caption)
-  if not result:
+  if result is None:
     await message.answer(
         "❌ Не зрозумів формат підпису. Приклад: `Товар +200 грн`",
         parse_mode="Markdown",
+    )
+    return
+  if result == "DB_ERROR":
+    await message.answer(
+        "⚠️ Помилка бази даних. Баланс не змінено, спробуй ще раз."
     )
     return
 
@@ -270,7 +375,6 @@ async def calculate_photo(message: Message):
   await message.answer(response, parse_mode="Markdown")
 
 
-# Инлайн-режим (предпросмотр без изменения базы)
 @dp.inline_query()
 async def inline_calc(query: InlineQuery):
   text = query.query.strip()
@@ -305,7 +409,7 @@ async def inline_calc(query: InlineQuery):
     ]
   else:
     action, amount, currency, sign = parsed
-    balances = get_user_balance(user_id)
+    balances = get_user_balance(user_id) or {"USD": 0.0, "UAH": 0.0}
     proj_balances = balances.copy()
 
     if sign == "-":
@@ -367,12 +471,18 @@ async def process_undo(callback: types.CallbackQuery):
       user_id = callback.from_user.id
 
       balances = get_user_balance(user_id)
+      if balances is None:
+        await callback.answer("Помилка бази даних.", show_alert=True)
+        return
+
       if sign == "+":
         balances[currency] -= amount
       else:
         balances[currency] += amount
 
-      save_user_balance(user_id, balances["USD"], balances["UAH"])
+      if not save_user_balance(user_id, balances["USD"], balances["UAH"]):
+        await callback.answer("Не вдалося зберегти баланс.", show_alert=True)
+        return
 
       if callback.inline_message_id:
         await bot.edit_message_text(
@@ -398,7 +508,7 @@ async def health_check(request):
 
 
 async def keep_alive(port: int):
-  """Периодически пингует локальный сервер, чтобы процесс не засыпал"""
+  """Периодически пингует локальный сервер, чтобы процесс не засыпал."""
   while True:
     try:
       url = f"http://127.0.0.1:{port}/"
@@ -407,7 +517,7 @@ async def keep_alive(port: int):
           logging.info(f"Keep-alive ping to {url}, status: {response.status}")
     except Exception as e:
       logging.error(f"Keep-alive ping failed: {e}")
-    await asyncio.sleep(300)  # Пауза 5 минут
+    await asyncio.sleep(300)
 
 
 async def main():
@@ -421,10 +531,7 @@ async def main():
   await site.start()
 
   print(f"Бот успішно запущений на порту {port}!")
-
-  # Запускаем фоновую задачу для самопинга
   asyncio.create_task(keep_alive(port))
-
   await dp.start_polling(bot)
 
 
